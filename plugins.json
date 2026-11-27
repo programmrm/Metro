@@ -1,0 +1,148 @@
+[
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/DiziBox.cs3",
+        "status": 1,
+        "version": 31,
+        "name": "DiziBox",
+        "internalName": "DiziBox",
+        "authors": [
+            "programmer"
+        ],
+        "description": "DiziBox — yabancı dizilerin yeni ve eski sezonlarını full hd izleyebileceğiniz platform.",
+        "fileSize": 32000,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=www.dizibox.live&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-896d3343b1c9ef09ccbacc84aa85946e5b58242cacf18cfc0af7b5b5f2065ab1"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/DiziMom.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "DiziMom",
+        "internalName": "DiziMom",
+        "authors": [
+            "programmer"
+        ],
+        "description": "DiziMom — yabancı dizi, film ve animeleri Türkçe dublaj/altyazılı olarak HD sunar.",
+        "fileSize": 26718,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=ddizimom.biz&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-930ef014ea76466f75f29a3153701a34a8375a02443426206cb9dcf8e5422209"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/DiziPal1601.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "DiziPal1601",
+        "internalName": "DiziPal1601",
+        "authors": [
+            "programmer",
+            "muratcesmecioglu"
+        ],
+        "description": "DiziPal1601 — dizipal1601.com için DiziPalOriginal tabanlı eklenti.",
+        "fileSize": 40988,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=https://dizipal1601.com&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-8d9a0810f804842c3709cf87a809b9c9e5c9b9c7e61ef0991a82242242919ac9"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/DiziPalOriginal.cs3",
+        "status": 1,
+        "version": 71,
+        "name": "DiziPalOriginal",
+        "internalName": "DiziPalOriginal",
+        "authors": [
+            "programmer",
+            "muratcesmecioglu"
+        ],
+        "description": "DiziPalOriginal — en yeni dizileri güvenli ve hızlı şekilde sunar.",
+        "fileSize": 31957,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=https://dizipal2036.com&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-95f03d686dd3055417719657ae5eea207d9dc5281e7b8d7f5efd637bcad1bd19"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/Dizilla.cs3",
+        "status": 1,
+        "version": 100,
+        "name": "Dizilla",
+        "internalName": "Dizilla",
+        "authors": [
+            "programmer"
+        ],
+        "description": "Dizilla — yabancı dizileri Türkçe dublaj ve altyazılı olarak 1080p kalitede sunar.",
+        "fileSize": 53890,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizillahd.com&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-4da255193db297dc504d2729037fac92ddda1e58d044af6c550bb952b80a11b6"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/FilmHdCehennemi_V2.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "FilmHdCehennemi_V2",
+        "internalName": "FilmHdCehennemi_V2",
+        "authors": [
+            "programmer"
+        ],
+        "description": "FilmHdCehennemi V2 — hdfilmcehennemi.nl üzerinden film ve dizi izleyin.",
+        "fileSize": 67492,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=www.hdfilmcehennemi.nl&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-aba7c8d823ccfbaf4f79cbcebd5e1197bd0b2d16fa12585485872e9b9c21220d"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/programmrm/Metro/builds/FullHDFilmizlesene.cs3",
+        "status": 1,
+        "version": 1,
+        "name": "FullHDFilmizlesene",
+        "internalName": "FullHDFilmizlesene",
+        "authors": [
+            "programmer"
+        ],
+        "description": "FullHDFilmizlesene — en yeni filmleri full HD kalitede izleyin.",
+        "fileSize": 22668,
+        "repositoryUrl": "https://github.com/programmrm/Metro",
+        "language": "tr",
+        "tvTypes": [
+            "Movie"
+        ],
+        "iconUrl": "https://www.google.com/s2/favicons?domain=www.fullhdfilmizlesene.now&sz=%size%",
+        "apiVersion": 1,
+        "fileHash": "sha256-b9d36e48d1747c22b0a448de11e65d03d37559c45eab2193c958d36858a020ae"
+    }
+]
