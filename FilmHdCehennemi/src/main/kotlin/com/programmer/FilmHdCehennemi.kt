@@ -22,6 +22,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 class FilmHdCehennemi : MainAPI() {
     override var mainUrl              = "https://www.hdfilmcehennemi.nl"
@@ -175,11 +176,65 @@ class FilmHdCehennemi : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page > 1) "${request.data}?page=$page" else request.data
-        val document = fetchDocument(url) ?: return newHomePageResponse(request.name, emptyList(), false)
-        val items = document.select("a.poster[data-token], div.poster[data-token]")
-            .mapNotNull { it.toSearchResponse() }
-        return newHomePageResponse(request.name, items)
+        try {
+            // 1. sayfanin HTML'inde <nav class="pagination-container" data-page-action="...">
+            // var; site sayfayi ?page= ile degil /load/page/<n>/<action>/ ile yukluyor.
+            if (page <= 1) {
+                val document = fetchDocument(request.data)
+                    ?: return newHomePageResponse(request.name, emptyList(), false)
+                val meta = readPageMeta(document)
+                pageMetaCache[request.data] = meta
+                val items = document.select(POSTER_SELECTOR).mapNotNull { it.toSearchResponse() }
+                val hasMore = meta.pages?.let { 1 < it } ?: false
+                return newHomePageResponse(request.name, items, hasMore)
+            }
+
+            val meta = pageMetaCache[request.data] ?: run {
+                val document = fetchDocument(request.data)
+                    ?: return newHomePageResponse(request.name, emptyList(), false)
+                readPageMeta(document).also { pageMetaCache[request.data] = it }
+            }
+            val action = meta.action
+                ?: return newHomePageResponse(request.name, emptyList(), false)
+
+            val document = fetchLoadPage(page, action)
+                ?: return newHomePageResponse(request.name, emptyList(), false)
+            val items = document.select(POSTER_SELECTOR).mapNotNull { it.toSearchResponse() }
+            val hasMore = meta.pages?.let { page < it } ?: items.isNotEmpty()
+            return newHomePageResponse(request.name, items, hasMore)
+        } catch (e: Exception) {
+            Log.e(TAG, "getMainPage error (sayfa $page): ${e.message}")
+            return newHomePageResponse(request.name, emptyList(), false)
+        }
+    }
+
+    private data class PageMeta(val action: String?, val pages: Int?)
+
+    private val pageMetaCache = ConcurrentHashMap<String, PageMeta>()
+
+    private fun readPageMeta(document: Document): PageMeta {
+        val nav = document.selectFirst("nav.pagination-container")
+        return PageMeta(
+            action = nav?.attr("data-page-action")?.trim()?.takeIf { it.isNotEmpty() },
+            pages = nav?.attr("data-pages")?.trim()?.toIntOrNull()
+        )
+    }
+
+    /** /load/page/<n>/<action>/ istegi X-Requested-With: fetch ile JSON dondurur: {"html":"..."} */
+    private suspend fun fetchLoadPage(page: Int, action: String): Document? = try {
+        val text = app.get(
+            "${mainUrl}/load/page/$page/$action/",
+            headers = pageHeaders + ("X-Requested-With" to "fetch"),
+            referer = mainUrl,
+            interceptor = interceptor,
+            timeout = REQUEST_TIMEOUT_S
+        ).text
+        val html = runCatching { mapper.readTree(text).get("html")?.asText(null) }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: text
+        Jsoup.parse(html, mainUrl)
+    } catch (e: Exception) {
+        Log.e(TAG, "fetchLoadPage error (sayfa $page/$action): ${e.message}")
+        null
     }
 
     private fun Element.toSearchResponse(): SearchResponse? {
@@ -760,6 +815,8 @@ class FilmHdCehennemi : MainAPI() {
 
     companion object {
         private const val TAG = "FilmHdCehennemi"
+
+        private const val POSTER_SELECTOR = "a.poster[data-token], div.poster[data-token]"
 
         // Her istek cloudflare ile kisitlanirken kisa timeout: takilma durumunda
         // CloudStream'in 120sn'lik istek basina zaman asimina girmeden donulur.
