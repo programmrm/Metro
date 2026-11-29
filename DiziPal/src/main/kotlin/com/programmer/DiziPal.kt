@@ -32,15 +32,25 @@ class DiziPal : MainAPI() {
 
     class CloudflareInterceptor(private val cloudflareKiller: CloudflareKiller): Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
-            val request  = chain.request()
-            val response = chain.proceed(request)
+            val response = chain.proceed(chain.request())
+            if (!isChallenge(response)) return response
+
+            // CloudflareKiller kendi isteğini atarken orijinal header'ları (Referer dahil)
+            // korur ve WebView ile cf_clearance cookie'sini alıp tekrar dener.
+            response.close()
+            return cloudflareKiller.intercept(chain)
+        }
+
+        private fun isChallenge(response: Response): Boolean {
+            val code = response.code
+            if (code != 403 && code != 503) return false
+            if (response.header("cf-mitigated").equals("challenge", ignoreCase = true)) return true
+            if (response.header("Server").orEmpty().contains("cloudflare", ignoreCase = true)) return true
+
             val body = runCatching { response.peekBody(1024 * 1024).string() }.getOrDefault("")
-
-            if (body.contains("Just a moment")) {
-                return cloudflareKiller.intercept(chain)
-            }
-
-            return response
+            return body.contains("Just a moment", ignoreCase = true) ||
+                body.contains("Attention Required", ignoreCase = true) ||
+                body.contains("you have been blocked", ignoreCase = true)
         }
     }
 
@@ -437,7 +447,7 @@ class DiziPal : MainAPI() {
     companion object {
         private val SEASON_URL_REGEX = Regex("""/sezon-(\d+)""")
         private val YEAR_REGEX = Regex("""(?:19|20)\d{2}""")
-        private val EP_SUFFIX_REGEX = Regex("""-\d+x\d+$""")
+        private val EP_SUFFIX_REGEX = Regex("""-\d+x\d+(?:-c\d+)?$""")
         private val PLAYER_HREF_REGEX = Regex("""\"href\":\"([^\"]*\?player=[^\"]+)\"""")
         private val EP_CARD_SUFFIX_REGEX = Regex(""",\s*\d+\.\s*Sezon[\s\S]*$""")
     }

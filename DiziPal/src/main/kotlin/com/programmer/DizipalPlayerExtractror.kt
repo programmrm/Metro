@@ -4,6 +4,7 @@ import android.util.Log
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -20,8 +21,27 @@ class DizipalPlayer : ExtractorApi() {
     override val requiresReferer = true
 
     private val mapper by lazy { jacksonObjectMapper() }
+    // Oynatıcı iframe sunucusu (four.dplayer82.site) Cloudflare WAF arkasında; düz
+    // OkHttp istekleri 403 "you have been blocked" alıyor. WebView ile cf_clearance alınır.
+    private val cloudflareKiller by lazy { CloudflareKiller() }
     private val commonUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+    // m3u8/altyazı istekleri de aynı CF host'una gidiyor; player'ın geçebilmesi için
+    // çözümden gelen cf_clearance cookie'si ve eşleşen WebView user-agent'ı eklenir.
+    private fun headersForCf(url: String, referer: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        runCatching {
+            cloudflareKiller.getCookieHeaders(url).toMultimap().forEach { (name, values) ->
+                values.firstOrNull()?.takeIf { it.isNotBlank() }?.let { out[name] = it }
+            }
+        }
+        if (out.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            out["User-Agent"] = commonUserAgent
+        }
+        out["Referer"] = referer
+        return out
+    }
 
     private fun originOf(url: String): String {
         val host = Regex("""^https?://([^/]+)""").find(url)?.groupValues?.getOrNull(1) ?: return ""
@@ -223,7 +243,7 @@ class DizipalPlayer : ExtractorApi() {
                     ) {
                         this.referer = originOf(playUrl)
                         this.quality = quality
-                        this.headers = mapOf("User-Agent" to commonUserAgent)
+                        this.headers = headersForCf(playUrl, url)
                     }
                 )
                 created = true
@@ -243,10 +263,7 @@ class DizipalPlayer : ExtractorApi() {
                         lang = label,
                         url = playSubUrl
                     ) {
-                        headers = mapOf(
-                            "Referer" to originOf(playSubUrl),
-                            "User-Agent" to commonUserAgent
-                        )
+                        headers = headersForCf(playSubUrl, url)
                     }
                 )
             }
@@ -262,7 +279,7 @@ class DizipalPlayer : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val response = app.get(url, referer = referer).text
+        val response = app.get(url, referer = referer, interceptor = cloudflareKiller).text
 
         // Yeni "NP" oynatıcı: window.NP_CONFIG = {...} (nm.php master + nsub.php altyazı)
         if (parseNpConfig(response, url, subtitleCallback, callback)) return
@@ -284,10 +301,7 @@ class DizipalPlayer : ExtractorApi() {
                     lang = subLang,
                     url = fixUrl(subUrl)
                 ) {
-                    headers = mapOf(
-                        "Referer" to url,
-                        "User-Agent" to commonUserAgent
-                    )
+                    headers = headersForCf(fixUrl(subUrl), url)
                 }
             )
         }
@@ -298,7 +312,7 @@ class DizipalPlayer : ExtractorApi() {
             val domain = domainRegex.find(url)?.value ?: "https://dplayer82.site"
             val apiUrl = "$domain/source2.php?v=$playlistId"
             Log.d("DiziPal", "--> apiUrl: $apiUrl")
-            val apiResponse = app.get(apiUrl, referer = url).text
+            val apiResponse = app.get(apiUrl, referer = url, interceptor = cloudflareKiller).text
 
             try {
                 val fileRegex = """"file"\s*:\s*"([^"]+)"""".toRegex()
@@ -325,7 +339,9 @@ class DizipalPlayer : ExtractorApi() {
                             url = fileUrl,
                             type = ExtractorLinkType.M3U8
                         ) {
-                            headers = mapOf("Origin" to domain, "Referer" to url)
+                            val linkHeaders = headersForCf(fileUrl, url).toMutableMap()
+                            linkHeaders["Origin"] = domain
+                            headers = linkHeaders
                             this.quality = Qualities.Unknown.value
                         }
                     )
