@@ -4,7 +4,6 @@ package com.programmer
 
 import android.util.Base64
 import android.util.Log
-import android.webkit.CookieManager
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.*
@@ -15,8 +14,11 @@ import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -32,12 +34,10 @@ class FilmHdCehennemi : MainAPI() {
     override val hasQuickSearch       = true
     override val supportedTypes       = setOf(TvType.Movie, TvType.TvSeries)
 
-    // Ana sayfa bolumleri tek tek yuklenir: Cloudflare challenge ilk istekte WebView ile
-    // cozuldugu icin sonraki istekler cookie ile aninda gelir, ard arda istek yapilinca
-    // her birinde WebView bekleniyordu.
+    // Her challenge istegi ayri WebView HTML alir (cf_clearance olusmuyor).
     override var sequentialMainPage       = true
-    override var sequentialMainPageDelay  = 200L
-    override var sequentialMainPageScrollDelay = 200L
+    override var sequentialMainPageDelay  = 150L
+    override var sequentialMainPageScrollDelay = 150L
 
     private val mapper by lazy { jacksonObjectMapper() }
     private val cloudflareKiller by lazy { CloudflareKiller() }
@@ -72,47 +72,59 @@ class FilmHdCehennemi : MainAPI() {
     ) : Interceptor {
         private val siteHost = runCatching { java.net.URI(mainUrl).host ?: "" }.getOrDefault("")
 
-        @Volatile
-        private var lastSolveAttemptMs = 0L
+        private fun isSiteHost(host: String?): Boolean =
+            host != null && host.contains("hdfilmcehennemi", ignoreCase = true)
 
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
 
-            // Embed/CDN isteklerinde cloudflare cozumu denenmez, dogrudan gonderilir.
-            if (request.url.host != siteHost) return chain.proceed(request)
+            // Embed sayfalari farkli host'ta (hdfilmcehennemi.mobi); onlar da ayni
+            // cloudflare korumasindan gectigi icin WebView yoluna duser.
+            if (!isSiteHost(request.url.host)) return chain.proceed(request)
 
             val response = chain.proceed(withSavedCookies(request))
-            if (!isChallenge(response)) return response
+            // CF, okhttp TLS parmak izi icin bazen body'siz bos 403 dondurur;
+            // "Just a moment" body'si olmasa bile 403/503 WebView yolunu tetikler.
+            Log.d(TAG, "interceptor code=${response.code} cl=${response.header("Content-Length")} url=${request.url}")
+            if (response.code != 403 && response.code != 503 && !isChallenge(response)) return response
 
-            // Cozum denemesi araliksiz yapilmaz: ana sayfa bolumleri ardisik geldigi icin
-            // her istekte WebView acilirsa toplam sure CloudStream'in zaman asimini asar.
-            if (System.currentTimeMillis() - lastSolveAttemptMs < SOLVE_INTERVAL_MS) return response
-            lastSolveAttemptMs = System.currentTimeMillis()
-
+            // DiziPal ile ayni yol: CloudflareKiller WebView'da challenge'i cozer,
+            // cf_clearance alir, okhttp retry eder. cf_clearance JA3'e bagli degil.
             response.close()
-            cloudflareKiller.savedCookies.remove(siteHost)
 
-            if (solveChallenge(request.url.toString())) {
-                val retried = chain.proceed(withSavedCookies(request))
-                if (!isChallenge(retried)) return retried
-                retried.close()
-                cloudflareKiller.savedCookies.remove(siteHost)
+            // WebView + fetch: navigasyon app-block verse bile XHR/fetch farkli muamele gorebilir
+            val html = fetchHtmlViaWebView(request.url.toString())
+            val embed = request.url.toString().contains("/video/embed/")
+            val minLen = if (embed) 500 else 5_000
+            if (!html.isNullOrBlank() && html.contains("<html", true) &&
+                html.length >= minLen &&
+                !html.contains("desteklenmiyor", ignoreCase = true) &&
+                !html.contains("Just a moment", ignoreCase = true)
+            ) {
+                Log.d(TAG, "fetch HTML ok (${html.length})")
+                return syntheticHtmlResponse(request, html)
             }
+            Log.d(TAG, "fetch HTML reddedildi len=${html?.length} head=${html?.take(120)}")
 
-            // Cozulemeyen challenge'da hata yerine challenge sayfasi doner (bos icerik).
             return chain.proceed(request)
         }
 
         private fun withSavedCookies(request: Request): Request {
-            if (cloudflareKiller.savedCookies[siteHost].isNullOrEmpty()) return request
+            val cookies = cloudflareKiller.savedCookies[siteHost]
+            val ua = WebViewResolver.webViewUserAgent
+            if (cookies.isNullOrEmpty() && ua.isNullOrBlank()) return request
             return runCatching {
                 val builder = request.newBuilder()
-                cloudflareKiller.getCookieHeaders(request.url.toString())
-                    .toMultimap()
-                    .forEach { (name, values) ->
-                        val value = values.firstOrNull() ?: return@forEach
-                        builder.header(name, value)
-                    }
+                if (!cookies.isNullOrEmpty()) {
+                    cloudflareKiller.getCookieHeaders(request.url.toString())
+                        .toMultimap()
+                        .forEach { (name, values) ->
+                            val value = values.firstOrNull() ?: return@forEach
+                            builder.header(name, value)
+                        }
+                } else if (!ua.isNullOrBlank()) {
+                    builder.header("User-Agent", ua)
+                }
                 builder.build()
             }.getOrDefault(request)
         }
@@ -124,45 +136,145 @@ class FilmHdCehennemi : MainAPI() {
             return body.contains("Just a moment", ignoreCase = true)
         }
 
-        private fun solveChallenge(url: String): Boolean {
-            if (adoptCookies(url)) return true
-            return runCatching {
+        /**
+         * WebView ile navigasyon yapildiginda site "Uygulama desteklenmiyor" sayfasi
+         * donuyor. Sayfa icindeki fetch (ayni origin, tarayici sec-fetch basliklariyla)
+         * bu engeli asabiliyor mu, bunu deneyiz.
+         *
+         * fetch sonucu promise olarak evaluateJavascript'e birakilmaz (callback takiliyor);
+         * yerine sonuc window'a yazilir ve sahte bir .css istegi tetiklenir. O istekte
+         * script tekrar calisir ve sonucu senkron dondurur.
+         */
+        private fun buildFetchScript(url: String): String {
+            val q = org.json.JSONObject.quote(url)
+            // Embed sayfalarda `data-token` yok; sadece sayfa hazir olunca HTML'i aliriz.
+            val isEmbed = url.contains("/video/embed/")
+            val minLen = if (isEmbed) "500" else "5000"
+            val needToken = if (isEmbed) "false" else "(h.indexOf('data-token')>=0)"
+            val ping = org.json.JSONObject.quote("https://www.hdfilmcehennemi.nl/__hdf_ping.css")
+            // WebView her istege paket adini (com.lagradost.cloudstream3) XRW olarak ekler;
+            // site "lagradost"/"cloudstream" iceren degeri engelliyor. JS header'i kendimiz
+            // yazdigimizda WebView ezmiyor, bu yuzden her fetch'te acikca belirtiliyor.
+            val targets = "[{u:" + q + ",h:{'Accept':'text/html,application/xhtml+xml'," +
+                "'X-Requested-With':'XMLHttpRequest'}}," +
+                "{u:" + q + ",h:{'Accept':'text/html,application/xhtml+xml'," +
+                "'X-Requested-With':'fetch'}}]"
+            return "(function(){try{" +
+                "if(window.__hdfDone)return 'DONE';" +
+                "if(window.__hdfData){window.__hdfDone=1;return window.__hdfData;}" +
+                "var h=document.documentElement?document.documentElement.outerHTML:'';" +
+                "if(h&&h.length>" + minLen + "&&" + needToken + ")return h;" +
+                "if(!window.__hdfHook){window.__hdfHook=1;" +
+                "window.__hdfQ=" + targets + ";window.__hdfM=[];window.__hdfI=0;" +
+                "var ping=function(){try{var i=new Image();" +
+                "i.src=" + ping + "+'?x='+Date.now();" +
+                "(document.body||document.documentElement).appendChild(i);}catch(e){}};" +
+                "var step=function(){" +
+                "if(window.__hdfI>=window.__hdfQ.length){" +
+                "try{window.__hdfData=JSON.stringify({m:window.__hdfM,h:window.__hdfH||''});}" +
+                "catch(e){window.__hdfData='{\"m\":[]}';}ping();return;}" +
+                "var it=window.__hdfQ[window.__hdfI++];" +
+                "var done=function(s,t){" +
+                "window.__hdfM.push({s:s,len:t?t.length:0," +
+                "h:(t||'').replace(/\\s+/g,' ').slice(0,400)});" +
+                "if(t&&t.length>" + minLen + "&&" + needToken + "){" +
+                "window.__hdfH=t;window.__hdfI=window.__hdfQ.length;step();return;}" +
+                "step();};" +
+                "try{fetch(it.u,{credentials:'include',headers:it.h})" +
+                ".then(function(r){return r.text().then(function(t){done(r.status,t);});})" +
+                ".catch(function(e){done(-1,'ERR:'+e);});}" +
+                "catch(e){done(-2,'EX:'+e);}};" +
+                "var start=function(){if(window.__hdfS)return;window.__hdfS=1;step();};" +
+                "if(document.readyState==='loading'){" +
+                "window.addEventListener('DOMContentLoaded',start);setTimeout(start,1500);}" +
+                "else start();}" +
+                "if(document.readyState!=='complete')return 'RD'+document.readyState;" +
+                "return 'WAIT i='+(window.__hdfI||0)+' n='+" +
+                "(window.__hdfM?window.__hdfM.length:0)+' rd='+document.readyState;" +
+                "}catch(e){return 'ERR:'+e}})()"
+        }
+
+        private fun fetchHtmlViaWebView(url: String): String? {
+            val captured = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            return try {
                 runBlocking {
                     WebViewResolver(
-                        // hicbir url'de durma: cf_clearance cookie'si gelince cikiyoruz
                         Regex(".^"),
                         listOf(Regex(".")),
-                        // cloudflare varsayilan user agent'ini istiyor
-                        null,
-                        // okhttp kullanilirsa cookie'ler yakalanamiyor
+                        CHROME_MOBILE_UA,
                         false,
-                        null,
-                        null,
-                        CHALLENGE_TIMEOUT_MS
-                    ).resolveUsingWebView(url, null, "GET") { adoptCookies(url) }
+                        buildFetchScript(url),
+                        { raw ->
+                            val decoded = decodeJsString(raw)
+                            val short = decoded?.take(100) ?: "null"
+                            if (decoded != null && decoded.startsWith("{") &&
+                                decoded.contains("\"m\"")
+                            ) {
+                                val obj = runCatching { org.json.JSONObject(decoded) }.getOrNull()
+                                val meta = obj?.optString("m").orEmpty()
+                                val html = obj?.optString("h").orEmpty()
+                                Log.d(TAG, "fetch sonuc meta=$meta html=${html.length}")
+                                val embed = url.contains("/video/embed/")
+                                if (html.length > (if (embed) 500 else 5_000) &&
+                                    (embed || html.contains("data-token"))
+                                ) {
+                                    captured.set(html)
+                                }
+                            } else {
+                                Log.d(TAG, "js raw rawlen=${decoded?.length} head=$short")
+                                val embed = url.contains("/video/embed/")
+                                if (decoded != null && decoded.length > (if (embed) 500 else 5_000) &&
+                                    (embed || decoded.contains("data-token"))
+                                ) {
+                                    captured.set(decoded)
+                                }
+                            }
+                        },
+                        WEBVIEW_HTML_TIMEOUT_MS
+                    ).resolveUsingWebView(url, null, BROWSER_HEADERS, "GET") { req ->
+                        val u = req.url.toString()
+                        // Yalnizca sahte .css ping'ini bekleriz; diger istekleri bloklamayiz.
+                        if (!u.contains("__hdf_ping")) return@resolveUsingWebView false
+                        val deadline = System.currentTimeMillis() + 10_000
+                        while (System.currentTimeMillis() < deadline) {
+                            if (captured.get() != null) {
+                                Log.d(TAG, "captured via ping")
+                                return@resolveUsingWebView true
+                            }
+                            Thread.sleep(100)
+                        }
+                        Log.d(TAG, "ping sonucsuz")
+                        false
+                    }
                 }
-                adoptCookies(url)
-            }.getOrDefault(false)
+                val html = captured.get()
+                Log.d(TAG, "fetchHtmlViaWebView: len=${html?.length} head=${html?.take(120)}")
+                html
+            } catch (e: Exception) {
+                Log.e(TAG, "fetchHtmlViaWebView hata: ${e.message}")
+                null
+            }
         }
 
-        private fun adoptCookies(url: String): Boolean {
-            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull() ?: return false
-            if (!cookie.contains("cf_clearance")) return false
-            val parsed = parseCookies(cookie)
-            synchronized(cloudflareKiller.savedCookies) {
-                cloudflareKiller.savedCookies[siteHost] = parsed
-            }
-            return true
+        private fun decodeJsString(raw: String?): String? {
+            if (raw.isNullOrBlank() || raw == "null") return null
+            // evaluateJavascript sonucu JSON string: "\"<html>...\""
+            return runCatching {
+                org.json.JSONTokener(raw).nextValue() as? String
+            }.getOrNull() ?: raw.trim('"')
         }
 
-        private fun parseCookies(raw: String): Map<String, String> = raw.split(";")
-            .mapNotNull { part ->
-                val idx = part.indexOf('=')
-                if (idx <= 0) null
-                else part.substring(0, idx).trim() to part.substring(idx + 1).trim()
-            }
-            .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
-            .toMap()
+        private fun syntheticHtmlResponse(request: Request, html: String): Response {
+            return Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(html.toResponseBody("text/html; charset=utf-8".toMediaType()))
+                .build()
+        }
+
     }
 
     override val mainPage = mainPageOf(
@@ -181,10 +293,15 @@ class FilmHdCehennemi : MainAPI() {
             // var; site sayfayi ?page= ile degil /load/page/<n>/<action>/ ile yukluyor.
             if (page <= 1) {
                 val document = fetchDocument(request.data)
-                    ?: return newHomePageResponse(request.name, emptyList(), false)
+                if (document == null) {
+                    Log.d(TAG, "mainPage ${request.name} doc=null")
+                    return newHomePageResponse(request.name, emptyList(), false)
+                }
                 val meta = readPageMeta(document)
                 pageMetaCache[request.data] = meta
-                val items = document.select(POSTER_SELECTOR).mapNotNull { it.toSearchResponse() }
+                val posters = document.select(POSTER_SELECTOR)
+                val items = posters.mapNotNull { it.toSearchResponse() }
+                Log.d(TAG, "mainPage ${request.name} posters=${posters.size} items=${items.size} title=${document.title().take(40)}")
                 val hasMore = meta.pages?.let { 1 < it } ?: false
                 return newHomePageResponse(request.name, items, hasMore)
             }
@@ -363,7 +480,7 @@ class FilmHdCehennemi : MainAPI() {
         val castNames = root?.get("actor")?.takeIf { it.isArray }
             ?.mapNotNull { it?.get("name")?.asText(null) }
             ?: document.select("a[href*='/oyuncu/']").mapNotNull { it.text().trim().takeIf { it.isNotBlank() } }
-        val actors = castNames?.map { Actor(it) } ?: emptyList()
+        val actors = castNames.map { Actor(it) }
 
         val trailer = document.selectFirst("iframe[src*='youtube']")?.attr("src")
             ?: document.selectFirst("a[href*='youtube']")?.attr("href")
@@ -434,14 +551,26 @@ class FilmHdCehennemi : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = fetchDocument(data) ?: return false
+        val document = fetchDocument(data)
+        if (document == null) {
+            Log.d(TAG, "loadLinks doc=null url=$data")
+            return false
+        }
         val iframeEl = document.selectFirst(
             "iframe[data-src*='/video/embed/'], iframe[src*='/video/embed/'], " +
                 "iframe.close[data-src], iframe.close[src], iframe[data-src], iframe[src]"
-        ) ?: return false
+        )
+        if (iframeEl == null) {
+            val iframes = document.select("iframe").map { it.attr("src").ifBlank { it.attr("data-src") } }
+            Log.d(TAG, "loadLinks iframe yok; iframes=$iframes")
+            return false
+        }
+        Log.d(TAG, "loadLinks embed=${iframeEl.attr("data-src").ifBlank { iframeEl.attr("src") }}")
         val embedUrl = fixUrl(iframeEl.attr("data-src").ifBlank { iframeEl.attr("src") })
         return resolveEmbed(embedUrl, data, subtitleCallback, callback)
     }
+
+    private data class EmbedVideo(val url: String, val tracks: List<Pair<String, String>>)
 
     private suspend fun resolveEmbed(
         embedUrl: String,
@@ -449,6 +578,40 @@ class FilmHdCehennemi : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        // once WebView icinde ayni-origin iframe ile HLS kaynagini al
+        val viaWv = extractVideoUrlViaWebView(embedUrl)
+        if (viaWv != null) {
+            Log.d(TAG, "embed via webview url=${viaWv.url.take(140)} tracks=${viaWv.tracks.size}")
+            if (viaWv.tracks.isEmpty()) {
+                parseM3u8Subtitles(viaWv.url, embedUrl, subtitleCallback)
+            } else {
+                viaWv.tracks.forEach { (url, lang) ->
+                    subtitleCallback.invoke(
+                        newSubtitleFile(lang = lang, url = url) {
+                            headers = mapOf("Referer" to "https://hdfilmcehennemi.mobi/")
+                        }
+                    )
+                }
+            }
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = this.name,
+                    url = viaWv.url,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://hdfilmcehennemi.mobi/"
+                    this.quality = -1
+                    headers = mapOf(
+                        "Referer" to "https://hdfilmcehennemi.mobi/",
+                        "Origin" to "https://hdfilmcehennemi.mobi",
+                    )
+                }
+            )
+            return true
+        }
+        Log.d(TAG, "webview embed basarisiz; decode yoluna donuluyor embed=$embedUrl")
+
         val page = try {
             app.get(embedUrl, referer = referer, interceptor = interceptor, timeout = REQUEST_TIMEOUT_S).text
         } catch (e: Exception) {
@@ -456,15 +619,19 @@ class FilmHdCehennemi : MainAPI() {
             return false
         }
 
+        Log.d(TAG, "embed sayfa len=${page.length} head=${page.take(120).replace("\n", " ")}")
         parseEmbedSubtitles(page, embedUrl, subtitleCallback)
 
         // Embed JS'i hash hesabına self.location.hostname değerini katıyor
         val embedHost = runCatching { java.net.URI(embedUrl).host }.getOrNull() ?: ""
         val videoUrl = decodeSourcesUrl(page, embedHost)
             ?: runLegacyAssignDecode(page)
+        Log.d(TAG, "decode videoUrl=$videoUrl")
 
         if (videoUrl == null || !videoUrl.startsWith("http")) {
-            return runCatching { loadExtractor(embedUrl, referer, {}, callback) }.getOrDefault(false)
+            val ok = runCatching { loadExtractor(embedUrl, referer, {}, callback) }.getOrDefault(false)
+            Log.d(TAG, "loadExtractor sonuc=$ok")
+            return ok
         }
 
         parseM3u8Subtitles(videoUrl, embedUrl, subtitleCallback)
@@ -485,6 +652,120 @@ class FilmHdCehennemi : MainAPI() {
             }
         )
         return true
+    }
+
+    // ---- Embed: WebView icinde ayni-origin iframe ile HLS kaynagi ----
+
+    /**
+     * Embed sayfasi dogrudan document olarak alinamiyor (CF 403). Ayni origin'de
+     * iframe olarak yuklenince sayfa calisiyor: /video/embed/<id>/kn/ istegi donuyor
+     * ve sayfa JS'i window.knAdres alanina HLS adresini yaziyor.
+     *
+     * WebView once hdfilmcehennemi.mobi kok sayfasinda aciliyor (cf_clearance),
+     * sonra ayni origin'den iframe enjekte ediliyor. Sonuc window'a yazilir ve
+     * sahte bir .css istegi tetiklenir; o istekte senkron dondurulur.
+     */
+    private fun buildEmbedScript(embedUrl: String): String {
+        val q = org.json.JSONObject.quote(embedUrl)
+        val ping = org.json.JSONObject.quote("https://hdfilmcehennemi.mobi/__hdf_ping.css")
+        return "(function(){try{" +
+            "if(window.__hdfData)return window.__hdfData;" +
+            "if(!document.documentElement)return 'NODOC';" +
+            "if(!window.__hdfHook){window.__hdfHook=1;" +
+            "var ping=function(){try{var i=new Image();i.src=" + ping + "+'?x='+Date.now();" +
+            "var p=document.body||document.documentElement;if(p)p.appendChild(i);}catch(e){}};" +
+            "var fin=function(o){if(window.__hdfData)return;" +
+            "try{window.__hdfData=JSON.stringify(o);}" +
+            "catch(e){window.__hdfData='{\"u\":\"\"}';}ping();};" +
+            "var create=function(){" +
+            "if(window.__hdfF)return;window.__hdfF=1;" +
+            "var el=document.createElement('iframe');el.id='__hdfFrame';el.src=" + q + ";" +
+            "el.style.cssText='position:fixed;left:-99999px;top:0;width:80px;height:80px;border:0;';" +
+            "window.__hdfEl=el;(document.body||document.documentElement).appendChild(el);" +
+            "var n=0;" +
+            "window.__hdfPoll=setInterval(function(){n++;" +
+            "try{var e2=window.__hdfEl;" +
+            "if(e2&&e2.parentNode===null){var p=document.body||document.documentElement;if(p)p.appendChild(e2);}" +
+            "var w=e2&&e2.contentWindow;if(w){" +
+            "var u=w.knAdres||'';var t=[];" +
+            "try{var pl=w.player&&w.player.getPlaylist&&w.player.getPlaylist();" +
+            "if(pl&&pl[0]){u=u||pl[0].file||'';" +
+            "t=(pl[0].tracks||[]).map(function(x){return {u:x.file||'',l:x.label||''};});}}" +
+            "catch(e){}" +
+            "if(u&&u.indexOf('http')===0){clearInterval(window.__hdfPoll);fin({u:u,t:t});return;}" +
+            "}}catch(e){}" +
+            "if(n>100){clearInterval(window.__hdfPoll);fin({u:'',e:'timeout'});}" +
+            "},150);};" +
+            "if(document.readyState==='loading'){" +
+            "document.addEventListener('DOMContentLoaded',create);setTimeout(create,3000);}" +
+            "else create();}" +
+            "return window.__hdfData||'WAIT';" +
+            "}catch(e){return 'ERR:'+e}})()"
+    }
+
+    private fun decodeJsResult(raw: String?): String? {
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return runCatching {
+            org.json.JSONTokener(raw).nextValue() as? String
+        }.getOrNull() ?: raw.trim('"')
+    }
+
+    private fun extractVideoUrlViaWebView(embedUrl: String): EmbedVideo? {
+        val captured = java.util.concurrent.atomic.AtomicReference<EmbedVideo?>(null)
+        return try {
+            runBlocking {
+                WebViewResolver(
+                    Regex(".^"),
+                    listOf(Regex("__hdf_ping")),
+                    CHROME_MOBILE_UA,
+                    false,
+                    buildEmbedScript(embedUrl),
+                    { raw ->
+                        val decoded = decodeJsResult(raw)
+                        when {
+                            decoded.isNullOrBlank() || decoded == "WAIT" -> {}
+                            decoded.startsWith("ERR") -> Log.d(TAG, "embed js: $decoded")
+                            decoded.startsWith("{") -> {
+                                val obj = runCatching { org.json.JSONObject(decoded) }.getOrNull()
+                                val u = obj?.optString("u").orEmpty()
+                                if (u.startsWith("http")) {
+                                    val tracks = ArrayList<Pair<String, String>>()
+                                    val arr = obj?.optJSONArray("t")
+                                    if (arr != null) {
+                                        for (i in 0 until arr.length()) {
+                                            val o = arr.optJSONObject(i) ?: continue
+                                            val fu = o.optString("u")
+                                            if (fu.startsWith("http")) {
+                                                tracks.add(fu to o.optString("l").ifBlank { "tr" })
+                                            }
+                                        }
+                                    }
+                                    captured.set(EmbedVideo(u, tracks))
+                                } else {
+                                    Log.d(TAG, "embed js: $decoded")
+                                }
+                            }
+                            else -> Log.d(TAG, "embed js head=${decoded.take(120)}")
+                        }
+                    },
+                    WEBVIEW_HTML_TIMEOUT_MS
+                ).resolveUsingWebView(MOBI_ROOT, null, BROWSER_HEADERS, "GET") { req ->
+                    val u = req.url.toString()
+                    if (!u.contains("__hdf_ping")) return@resolveUsingWebView false
+                    val deadline = System.currentTimeMillis() + 12_000
+                    while (System.currentTimeMillis() < deadline && captured.get() == null) {
+                        Thread.sleep(100)
+                    }
+                    captured.get() != null
+                }
+            }
+            val video = captured.get()
+            Log.d(TAG, "extractVideoUrlViaWebView: ${video?.url?.take(140) ?: "null"}")
+            video
+        } catch (e: Exception) {
+            Log.e(TAG, "extractVideoUrlViaWebView hata: ${e.message}")
+            null
+        }
     }
 
     private fun runLegacyAssignDecode(page: String): String? {
@@ -818,16 +1099,40 @@ class FilmHdCehennemi : MainAPI() {
 
         private const val POSTER_SELECTOR = "a.poster[data-token], div.poster[data-token]"
 
+        // Embed iframe'i hdfilmcehennemi.mobi host'unda. O host dogrudan document
+        // (top-level) navigasyonunu Cloudflare ile 403'te engelliyor; ayni origin'de
+        // iframe olarak yuklenince sayfa calisiyor ve /kn/ istegi HLS kaynagini veriyor.
+        // WebView'i once bu kok sayfada aciyoruz (cf_clearance burada olusuyor),
+        // sonra ayni origin'den iframe'i enjekte ediyoruz.
+        private const val MOBI_ROOT = "https://hdfilmcehennemi.mobi/"
+
         // Her istek cloudflare ile kisitlanirken kisa timeout: takilma durumunda
         // CloudStream'in 120sn'lik istek basina zaman asimina girmeden donulur.
-        private const val REQUEST_TIMEOUT_S = 30L
+        // WebView HTML fallback'i de bu sure icinde bitmeli.
+        private const val REQUEST_TIMEOUT_S = 45L
 
-        // WebView acilma araligi: ana sayfa bolumleri ardisik gelir, her birinde
-        // challenge cozumu denenirse toplam sure zaman asimini asar.
-        private const val SOLVE_INTERVAL_MS = 30_000L
+        // WebView HTML yakalama: sayfa ~2-5sn'de yukleniyor, 20sn ust sinir.
+        private const val WEBVIEW_HTML_TIMEOUT_MS = 20_000L
 
-        // CloudflareKiller 60sn bekliyordu; 20sn'de donulur.
-        private const val CHALLENGE_TIMEOUT_MS = 20_000L
+        // sec-ch-ua* bilincli olarak gonderilmez: WebView'in gercek (Android/Chromium 109)
+        // client-hint degerleri UA ile tutarli kalsin.
+        private val BROWSER_HEADERS = mapOf(
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            "Accept-Language" to "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+            "X-Requested-With" to "XMLHttpRequest",
+            "Upgrade-Insecure-Requests" to "1",
+            "Sec-Fetch-Dest" to "document",
+            "Sec-Fetch-Mode" to "navigate",
+            "Sec-Fetch-Site" to "none",
+            "Sec-Fetch-User" to "?1"
+        )
+
+        // "; wv" icermeyen duz Chrome Desktop UA - site WebView'i "uygulama" diye eleyebiliyor.
+        // WebView'in gercek client-hint'lari (sec-ch-ua: Chromium/109, platform: Android)
+        // ile TUTARLI olmali; UA Windows/131 iken site "Uygulama desteklenmiyor" diyor.
+        private const val CHROME_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/109.0.5414.123 Mobile Safari/537.36"
 
         private const val CHALLENGE_PEEK_LIMIT = 64 * 1024L
 

@@ -94,7 +94,16 @@ class DiziPal : MainAPI() {
     )
 
     private suspend fun fetch(url: String): Document? = try {
-        app.get(url, interceptor = interceptor, headers = commonHeaders).document
+        val resp = app.get(url, interceptor = interceptor, headers = commonHeaders)
+        val doc = resp.document
+        val html = doc.toString()
+        val challenge = html.contains("Just a moment", ignoreCase = true) ||
+            html.contains("cf-mitigated", ignoreCase = true) ||
+            html.contains("challenge-platform", ignoreCase = true)
+        if (challenge) {
+            Log.d("DZP", "fetch challenge: $url code=${resp.code} len=${html.length}")
+        }
+        doc
     } catch (e: Exception) {
         Log.e("DZP", "fetch error ($url): ${e.message}")
         null
@@ -168,7 +177,11 @@ class DiziPal : MainAPI() {
     }
 
     /**
-     * a.ecl kartları: href="/bolum/<slug>-<s>x<e>" → "/series/<slug>".
+     * Bölüm kartları: href="/bolum/<slug>-<s>x<e>" → "/series/<slug>".
+     * Masaüstü UA'da overlay anchor'ın sınıfı "ecl"; mobil UA'da site
+     * class'sız anchor + farklı wrapper (ecx) döndürüyor. Bu yüzden seçiciye
+     * sınıf şartı koymuyoruz, href ön eki yeterli.
+     * trk (ALTYAZI/DUBLAJ butonu) ve mwr linkleri de aynı slug'a gider; dedup eleiyor.
      * Bölüm slug'ı dizi slug'ının sonuna "-<s>x<e>" eklenmiş halidir;
      * site farklıysa (ör. gassal-c11) /series/<slug> 301 ile doğru adrese yönlendirir.
      */
@@ -179,7 +192,7 @@ class DiziPal : MainAPI() {
         val seen = mutableSetOf<String>()
         val items = mutableListOf<SearchResponse>()
 
-        for (card in doc.select("a.ecl[href]")) {
+        for (card in doc.select("a[href]")) {
             val path = card.attr("href").substringBefore("?")
             if (!path.startsWith("/bolum/")) continue
             val label = card.attr("aria-label")
@@ -198,10 +211,11 @@ class DiziPal : MainAPI() {
             val year = YEAR_REGEX.find(label)?.value?.toIntOrNull()
             items.add(
                 newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
-                    // a.ecl boş bir overlay'dir; görsel kartın (div.ec) içinde durur.
+                    // Overlay anchor boş; görsel kart içindeki img'yi al.
                     this.posterUrl = fixUrlNull(
                         card.selectFirst("img")?.attr("src")
                             ?: card.parent()?.selectFirst("img")?.attr("src")
+                            ?: card.parent()?.parent()?.selectFirst("img")?.attr("src")
                     )
                     this.year = year
                 }
@@ -354,7 +368,7 @@ class DiziPal : MainAPI() {
         val html = try {
             // React flight payload'ındaki JSON çift kaçışlı gelir ("\"ciphertext\":...");
             // regexlerimiz düz tırnak beklediği için normalize ediyoruz.
-            app.get(data, interceptor = interceptor, headers = commonHeaders).text
+            app.get(data, interceptor = interceptor, headers = commonHeaders, timeout = 30L).text
                 .replace("\\\"", "\"")
         } catch (e: Exception) {
             Log.e("DZP", "bolum sayfasi alinamadi: ${e.message}")
