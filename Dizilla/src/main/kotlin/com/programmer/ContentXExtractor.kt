@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.KotlinModule
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import java.security.MessageDigest
 
 open class ContentX : ExtractorApi() {
     override val name            = "ContentX"
@@ -24,7 +25,11 @@ open class ContentX : ExtractorApi() {
         val extRef   = referer ?: ""
         Log.d("Kekik_${this.name}", "url » $url")
 
-        val iSource  = app.get(url, referer=extRef).text
+        val iSource  = app.get(
+            url,
+            referer = extRef,
+            headers = mapOf("User-Agent" to USER_AGENT)
+        ).text
 
         // Yeni "NP" oynatıcı (four.pichive.online): window.NP_CONFIG = {...}
         if (parseNpConfig(iSource, subtitleCallback, callback)) return
@@ -110,7 +115,11 @@ open class ContentX : ExtractorApi() {
             }
         }
 
-        val vidSource  = app.get("${mainUrl}/source2.php?v=${iExtract}", referer=extRef).text
+        val vidSource  = app.get(
+            "${mainUrl}/source2.php?v=${iExtract}",
+            referer = extRef,
+            headers = mapOf("User-Agent" to USER_AGENT)
+        ).text
         Log.d("Kekik_${this.name}", "source2.php response length: ${vidSource.length}")
 
         var linksCreated = false
@@ -245,7 +254,9 @@ open class ContentX : ExtractorApi() {
                 }
                 for (m3uUrl in m3uUrls) {
                     Log.d("Kekik_${this.name}", "Fetching M3U8 for subs: $m3uUrl")
-                    val m3uBody = try { app.get(m3uUrl, referer=extRef).text } catch (e: Exception) { continue }
+                    val m3uBody = try {
+                        app.get(m3uUrl, referer = extRef, headers = mapOf("User-Agent" to USER_AGENT)).text
+                    } catch (e: Exception) { continue }
                     for (subMatch in Regex("""#EXT-X-MEDIA:TYPE=SUBTITLES[^#]*?URI="([^"]+)"[^#]*?LANGUAGE="([^"]+)"""").findAll(m3uBody)) {
                         val subUri = subMatch.groupValues[1]
                         val subLang = subMatch.groupValues[2]
@@ -264,7 +275,8 @@ open class ContentX : ExtractorApi() {
     /**
      * four.pichive.online yeni oynatıcısı: iframe sayfasında window.NP_CONFIG = {...} gelir.
      * sources[].master (nm.php) ve subtitles[].url (nsub.php) yalnızca kendi origin'inden
-     * gelen Referer ile cevap verir; aksi halde 404 döner.
+     * gelen Referer ile cevap verir. Ayrıca window.NP_GATE proof-of-work token'ı "&p=" olarak
+     * eklenmezse sunucu 404 döner.
      */
     private suspend fun parseNpConfig(
         iSource: String,
@@ -279,24 +291,37 @@ open class ContentX : ExtractorApi() {
         val config = runCatching { mapper.readTree(iSource.substring(brace)) }.getOrNull() ?: return false
         var created = false
 
+        // NP gate: her master/altyazı URL'sine "&p=<token>" eklenmeli, yoksa sunucu 404 döner
+        val gateNode = config.get("gate")
+        val gateN = gateNode?.get("n")?.asText()?.trim()?.takeIf { it.isNotEmpty() }
+        val gateB = gateNode?.get("b")?.asInt(12) ?: 12
+        val gateToken = gateN?.let { computeGateToken(iSource, it, gateB) }
+        val gateSuffix = if (gateToken != null) "&p=$gateToken" else ""
+        Log.d("Kekik_${this.name}", "NP gate: n=$gateN b=$gateB token=$gateToken")
+
         val sources = config.get("sources")
         if (sources != null && sources.isArray) {
             for (node in sources) {
                 val master = node.get("master")?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val playUrl = master + gateSuffix
                 val title = node.get("title")?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: this.name
-                val referer = originOf(master)
+                val referer = originOf(playUrl)
                 val quality = Regex("""(\d{3,4})[pP]""").find(title)?.groupValues?.get(1)?.toIntOrNull()
                     ?: Qualities.Unknown.value
-                Log.d("Kekik_${this.name}", "NP master: $title → $master (referer $referer)")
+                Log.d("Kekik_${this.name}", "NP master: $title → $playUrl (referer $referer)")
                 callback.invoke(
                     newExtractorLink(
                         source  = this.name,
                         name    = "${this.name} - $title",
-                        url     = master,
+                        url     = playUrl,
                         type    = ExtractorLinkType.M3U8
                     ) {
                         this.referer = referer
                         this.quality = quality
+                        this.headers = mapOf(
+                            "User-Agent" to USER_AGENT,
+                            "Referer" to referer
+                        )
                     }
                 )
                 created = true
@@ -307,16 +332,17 @@ open class ContentX : ExtractorApi() {
         if (subtitles != null && subtitles.isArray) {
             for (node in subtitles) {
                 val subUrl = node.get("url")?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val playSubUrl = subUrl + gateSuffix
                 val lang = node.get("lang")?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: "tr"
                 val label = node.get("label")?.asText()?.trim()?.takeIf { it.isNotEmpty() } ?: lang
-                Log.d("Kekik_${this.name}", "NP altyazı: $label → $subUrl")
+                Log.d("Kekik_${this.name}", "NP altyazı: $label → $playSubUrl")
                 subtitleCallback.invoke(
                     newSubtitleFile(
                         lang = label,
-                        url  = subUrl
+                        url  = playSubUrl
                     ) {
                         headers = mapOf(
-                            "Referer" to originOf(subUrl),
+                            "Referer" to originOf(playSubUrl),
                             "User-Agent" to USER_AGENT
                         )
                     }
@@ -333,8 +359,156 @@ open class ContentX : ExtractorApi() {
         return "https://$host/"
     }
 
+    private fun sha256Words(input: String): IntArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(Charsets.UTF_8))
+        return IntArray(8) { i ->
+            val o = i * 4
+            ((digest[o].toInt() and 0xff) shl 24) or
+                    ((digest[o + 1].toInt() and 0xff) shl 16) or
+                    ((digest[o + 2].toInt() and 0xff) shl 8) or
+                    (digest[o + 3].toInt() and 0xff)
+        }
+    }
+
+    private fun splitConcat(expr: String): List<String> {
+        val parts = mutableListOf<String>()
+        val sb = StringBuilder()
+        var quote: Char? = null
+        for (c in expr) {
+            when {
+                quote != null -> {
+                    sb.append(c)
+                    if (c == quote) quote = null
+                }
+                c == '\'' || c == '"' -> {
+                    quote = c
+                    sb.append(c)
+                }
+                c == '+' -> {
+                    parts.add(sb.toString())
+                    sb.setLength(0)
+                }
+                else -> sb.append(c)
+            }
+        }
+        parts.add(sb.toString())
+        return parts.map { it.trim() }
+    }
+
+    private fun buildGateInput(
+        parts: List<String>,
+        tokenVar: String,
+        token: String,
+        paramVar: String,
+        paramValue: String,
+        saltVar: String,
+        salt: String
+    ): String? {
+        val out = StringBuilder()
+        for (p in parts) {
+            when {
+                p.length >= 2 && ((p.startsWith("'") && p.endsWith("'")) ||
+                        (p.startsWith("\"") && p.endsWith("\""))) ->
+                    out.append(p.substring(1, p.length - 1))
+                p == tokenVar -> out.append(token)
+                p == paramVar -> out.append(paramValue)
+                p == saltVar -> out.append(salt)
+                else -> return null
+            }
+        }
+        return out.toString()
+    }
+
+    private fun gateIterations(bits: Int): Int {
+        return minOf(MAX_GATE_ITERATIONS, (1L shl minOf(bits + 8, 30)).toInt())
+    }
+
+    // window.NP_GATE(gateN, ee) fonksiyonunu iframe HTML'inden çözüp token üretir
+    private fun npGateToken(pageSource: String, gateN: String): String? {
+        val start = pageSource.indexOf("NP_GATE")
+        if (start < 0) return null
+        val body = pageSource.substring(start)
+
+        val saltMatch = GATE_SALT_REGEX.find(body) ?: return null
+        val saltVar = saltMatch.groupValues[1]
+        val salt = saltMatch.groupValues[2]
+            .split(',')
+            .mapNotNull { it.trim().toIntOrNull() }
+            .map { it.toChar() }
+            .joinToString("")
+
+        val tokenMatch = GATE_TOKEN_REGEX.find(body) ?: return null
+        val tokenVar = tokenMatch.groupValues[1]
+        val base = tokenMatch.groupValues[2].toIntOrNull() ?: return null
+        if (base !in 2..36) return null
+
+        val condMatch = GATE_COND_REGEX.find(body) ?: return null
+        val expr = condMatch.groupValues[1]
+        val wordIndex = condMatch.groupValues[2].toIntOrNull() ?: return null
+        val op = condMatch.groupValues[3]
+        val opValue = condMatch.groupValues[4].toIntOrNull() ?: return null
+
+        val paramMatch = GATE_PARAM_REGEX.find(body) ?: return null
+        val paramVar = paramMatch.groupValues[1]
+
+        val parts = splitConcat(expr)
+
+        val isAnd = op == "&"
+        val shift = opValue % 32
+        val bits = if (isAnd) Integer.bitCount(opValue) else if (shift == 0) 32 else 32 - shift
+        val cap = gateIterations(bits)
+
+        for (n in 0 until cap) {
+            val token = if (base == 10) n.toString() else Integer.toString(n, base)
+            val input = buildGateInput(parts, tokenVar, token, paramVar, gateN, saltVar, salt)
+                ?: return null
+            val words = sha256Words(input)
+            if (wordIndex !in words.indices) return null
+            val unsigned = words[wordIndex].toLong() and 0xFFFFFFFFL
+            val ok = if (isAnd) {
+                (unsigned and opValue.toLong()) == 0L
+            } else if (shift == 0) {
+                unsigned == 0L
+            } else {
+                (unsigned shr shift) == 0L
+            }
+            if (ok) return token
+        }
+        return null
+    }
+
+    // np.js: NP_GATE yoksa fallback → ee(gateN + ":" + n)[0] >>> (32-b) === 0
+    private fun fallbackGateToken(gateN: String, gateB: Int): String? {
+        val b = gateB.coerceIn(0, 32)
+        val shift = (32 - b) % 32
+        val bits = if (shift == 0) 32 else 32 - shift
+        val cap = gateIterations(bits)
+        for (n in 0 until cap) {
+            val unsigned = sha256Words("$gateN:$n")[0].toLong() and 0xFFFFFFFFL
+            val ok = if (shift == 0) unsigned == 0L else (unsigned shr shift) == 0L
+            if (ok) return n.toString()
+        }
+        return null
+    }
+
+    private fun computeGateToken(pageSource: String, gateN: String, gateB: Int): String? {
+        val token = runCatching { npGateToken(pageSource, gateN) }.getOrNull()
+        if (token != null) return token
+        return runCatching { fallbackGateToken(gateN, gateB) }.getOrNull()
+    }
+
     companion object {
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        private const val MAX_GATE_ITERATIONS = 100_000_000
+        private val GATE_SALT_REGEX =
+            Regex("""var\s+(\w+)\s*=\s*String\.fromCharCode\(([0-9,\s]+)\)""")
+        private val GATE_TOKEN_REGEX =
+            Regex("""var\s+(\w+)\s*=\s*\w+\.toString\((\d+)\)""")
+        private val GATE_COND_REGEX =
+            Regex("""\(\s*\w+\s*\(([^()]*)\)\s*\[\s*(\d+)\s*\]\s*(&|>>>)\s*(\d+)\s*\)\s*===\s*0""")
+        private val GATE_PARAM_REGEX =
+            Regex("""NP_GATE\s*=\s*function\s*\(\s*(\w+)""")
     }
 }
