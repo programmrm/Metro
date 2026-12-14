@@ -93,7 +93,6 @@ subprojects {
         implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.21.2")
         implementation("com.fasterxml.jackson.core:jackson-databind:2.21.2")
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-        implementation("com.github.vidstige:jadb:v1.2.1")
     }
 }
 
