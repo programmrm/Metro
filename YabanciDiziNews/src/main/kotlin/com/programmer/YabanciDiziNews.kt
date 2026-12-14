@@ -138,7 +138,6 @@ class YabanciDiziNews : MainAPI() {
             ?: link.attr("title").trim().removeSuffix(" izle").trim().ifBlank { null }
             ?: link.text().trim().ifBlank { null }
             ?: return null
-        if (title.isEmpty()) return null
 
         val img = selectFirst("img")
         val poster = fixUrlNull(
@@ -501,10 +500,7 @@ class YabanciDiziNews : MainAPI() {
                 referer = pageUrl,
             )
             val embedHtml = embedResponse.text
-            val decrypted = decryptCryptoJs(embedHtml)
-            val sourceHtml = decrypted ?: embedHtml
-            val fileUrl = extractFileUrl(sourceHtml)
-                ?: extractFileUrl(embedHtml)
+            val fileUrl = extractFileUrl(decryptCryptoJs(embedHtml) ?: embedHtml)
                 ?: run {
                     Log.e(TAG, "stream URL bulunamadı: $embedUrl")
                     return false
@@ -533,17 +529,9 @@ class YabanciDiziNews : MainAPI() {
         }
     }
 
-    private fun extractFileUrl(html: String): String? {
-        val patterns = listOf(
-            Regex("""file\s*:\s*['"]([^'"]+)['"]"""),
-            Regex("""["']file["']\s*:\s*["']([^"']+)["']"""),
-            Regex("""(https?://[^\s"'<>]+\.m3u8[^\s"'<>]*)"""),
-        )
-        for (pattern in patterns) {
-            pattern.find(html)?.groupValues?.get(1)?.trim()?.ifBlank { null }?.let { return it }
-        }
-        return null
-    }
+    private fun extractFileUrl(html: String): String? =
+        Regex("""file\s*:\s*['"]([^'"]+)['"]""")
+            .find(html)?.groupValues?.get(1)?.trim()?.ifBlank { null }
 
     private fun decryptCryptoJs(html: String): String? {
         val match = Regex("""CryptoJS\.AES\.decrypt\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']\s*\)""")
@@ -552,9 +540,6 @@ class YabanciDiziNews : MainAPI() {
         val passphrase = match.groupValues[2]
 
         val raw = runCatching { Base64.decode(cipherTextB64, Base64.DEFAULT) }.getOrNull()
-            ?: runCatching {
-                Base64.decode(cipherTextB64.replace('-', '+').replace('_', '/'), Base64.DEFAULT)
-            }.getOrNull()
             ?: return null
 
         if (raw.size < 16) return null
