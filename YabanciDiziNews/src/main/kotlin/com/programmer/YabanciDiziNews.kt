@@ -12,15 +12,22 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.ByteArrayOutputStream
+import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+private fun JsonNode?.str(field: String): String? =
+    this?.path(field)?.asText(null)?.trim()?.ifBlank { null }
+
+private fun JsonNode?.intOf(field: String): Int? =
+    this?.path(field)?.asText(null)?.trim()?.toIntOrNull()
+
 class YabanciDiziNews : MainAPI() {
     override var mainUrl              = "https://yabancidizi.news"
-    override var name                 = "YabanciDizi"
+    override var name                 = "YabanciDiziNews"
     override val hasMainPage          = true
     override var lang                 = "tr"
     override val hasQuickSearch       = true
@@ -28,10 +35,14 @@ class YabanciDiziNews : MainAPI() {
 
     private val mapper by lazy { jacksonObjectMapper() }
 
-    private val baseHeaders = mapOf(
+    private val uaHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language" to "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    )
+
+    private val baseHeaders = uaHeaders + mapOf(
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         "sec-ch-ua" to "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\", \"Google Chrome\";v=\"131\"",
         "sec-ch-ua-mobile" to "?0",
         "sec-ch-ua-platform" to "\"Windows\"",
@@ -60,13 +71,14 @@ class YabanciDiziNews : MainAPI() {
         "Sec-Fetch-Site" to "same-origin",
     )
 
-    private val externalHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language" to "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    )
+    private fun udys() = mapOf("udys" to System.currentTimeMillis().toString())
 
-    private fun newUdys(): String = System.currentTimeMillis().toString()
+    private suspend fun getDoc(
+        url: String,
+        headers: Map<String, String> = baseHeaders,
+        reqCookies: Map<String, String> = udys(),
+        referer: String = "$mainUrl/",
+    ): Document = app.get(url = url, headers = headers, cookies = reqCookies, referer = referer).document
 
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Son Eklenenler",
@@ -95,13 +107,7 @@ class YabanciDiziNews : MainAPI() {
 
         return try {
             val headers = if (request.data.startsWith("$mainUrl/_get_")) listHeaders else baseHeaders
-            val response = app.get(
-                url = url,
-                headers = headers,
-                cookies = mapOf("udys" to newUdys()),
-                referer = "$mainUrl/",
-            )
-            val items = response.document.parseCards()
+            val items = getDoc(url, headers).parseCards()
             val hasNext = request.data != "$mainUrl/" && items.isNotEmpty()
             newHomePageResponse(name, items, hasNext)
         } catch (e: Exception) {
@@ -147,21 +153,30 @@ class YabanciDiziNews : MainAPI() {
         )
 
         val year = selectFirst(".mofy-movpoint p")?.text()?.trim()?.toIntOrNull()
-            ?: Regex("""\b(19|20)\d{2}\b""").find(text())?.value?.toIntOrNull()
+            ?: YEAR_RE.find(text())?.value?.toIntOrNull()
         val rating = selectFirst(".mofy-movpoint span")?.text()?.trim()?.toFloatOrNull()
 
-        return if (type == TvType.Movie) {
-            newMovieSearchResponse(title, url, TvType.Movie) {
-                this.posterUrl = poster
-                this.year      = year
-                this.score     = rating?.let { Score.from10(it) }
-            }
-        } else {
-            newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
-                this.posterUrl = poster
-                this.year      = year
-                this.score     = rating?.let { Score.from10(it) }
-            }
+        return buildSearchResponse(title, url, type, poster, year, rating)
+    }
+
+    private fun buildSearchResponse(
+        title: String,
+        url: String,
+        type: TvType,
+        poster: String? = null,
+        year: Int? = null,
+        score: Float? = null,
+    ): SearchResponse = if (type == TvType.Movie) {
+        newMovieSearchResponse(title, url, TvType.Movie) {
+            this.posterUrl = poster
+            this.year      = year
+            this.score     = score?.let { Score.from10(it) }
+        }
+    } else {
+        newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+            this.posterUrl = poster
+            this.year      = year
+            this.score     = score?.let { Score.from10(it) }
         }
     }
 
@@ -175,39 +190,28 @@ class YabanciDiziNews : MainAPI() {
                 url = url,
                 data = emptyMap(),
                 headers = ajaxHeaders,
-                cookies = mapOf("udys" to newUdys()),
+                cookies = udys(),
                 referer = "$mainUrl/",
             )
-            val root = mapper.readTree(response.text)
-            val results = root.path("data").path("result")
+            val results = mapper.readTree(response.text).path("data").path("result")
             if (!results.isArray) return emptyList()
 
             val seen = mutableSetOf<String>()
             results.mapNotNull { node ->
-                val type = node.path("s_type").asText()
-                val link = node.path("s_link").asText(null)?.trim()?.ifBlank { null } ?: return@mapNotNull null
-                val title = node.path("s_name").asText(null)?.trim()?.ifBlank { null } ?: return@mapNotNull null
-                val isMovie = type == "1"
+                val link = node.str("s_link") ?: return@mapNotNull null
+                val title = node.str("s_name") ?: return@mapNotNull null
+                val isMovie = node.str("s_type") == "1"
                 val itemUrl = "$mainUrl/" + (if (isMovie) "film/" else "dizi/") + link
                 if (!seen.add(itemUrl)) return@mapNotNull null
 
-                val image = node.path("s_image").asText(null)?.trim()?.ifBlank { null }
-                val poster = image?.let {
+                val poster = node.str("s_image")?.let {
                     fixUrlNull(if (isMovie) "/uploads/series/$it" else "/uploads/series/cover/$it")
                 }
-                val year = node.path("s_year").asText(null)?.trim()?.toIntOrNull()
-
-                if (isMovie) {
-                    newMovieSearchResponse(title, itemUrl, TvType.Movie) {
-                        this.posterUrl = poster
-                        this.year      = year
-                    }
-                } else {
-                    newTvSeriesSearchResponse(title, itemUrl, TvType.TvSeries) {
-                        this.posterUrl = poster
-                        this.year      = year
-                    }
-                }
+                buildSearchResponse(
+                    title, itemUrl,
+                    if (isMovie) TvType.Movie else TvType.TvSeries,
+                    poster, node.intOf("s_year"), null,
+                )
             }
         } catch (e: Exception) {
             Log.e(TAG, "search hatası: ${e.message}")
@@ -219,16 +223,10 @@ class YabanciDiziNews : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         return try {
-            var fixedUrl = fixUrl(url)
-            if (fixedUrl.contains("/sezon-")) fixedUrl = fixedUrl.substringBefore("/sezon-")
-
-            val response = app.get(
-                url = fixedUrl,
-                headers = baseHeaders,
-                cookies = mapOf("udys" to newUdys()),
-                referer = "$mainUrl/",
-            )
-            val doc = response.document
+            val fixedUrl = fixUrl(url).let {
+                if (it.contains("/sezon-")) it.substringBefore("/sezon-") else it
+            }
+            val doc = getDoc(fixedUrl)
             val movieLd = findJsonLd(doc, "Movie")
             if (movieLd != null || fixedUrl.contains("/film/")) {
                 parseMovie(doc, fixedUrl, movieLd)
@@ -253,11 +251,48 @@ class YabanciDiziNews : MainAPI() {
         return null
     }
 
-    private fun jsonImage(node: JsonNode?): String? {
+    private fun imageOf(node: JsonNode?): String? {
         if (node == null || node.isMissingNode || node.isNull) return null
         if (node.isTextual) return node.asText(null)?.ifBlank { null }
-        if (node.isArray) return node.firstOrNull()?.let { jsonImage(it) }
+        if (node.isArray) return node.firstOrNull()?.let { imageOf(it) }
         return node.path("url").asText(null)?.ifBlank { null }
+    }
+
+    private data class Meta(
+        val title: String,
+        val poster: String?,
+        val plot: String?,
+        val year: Int?,
+        val score: Double?,
+        val tags: List<String>,
+        val actors: List<Actor>,
+        val trailer: String?,
+    )
+
+    private fun parseMeta(doc: Document, ld: JsonNode?, turPath: String, h1Cleanup: Regex): Meta? {
+        val title = ld.str("name")
+            ?: doc.selectFirst("h1")?.text()?.trim()?.replace(h1Cleanup, "")?.ifBlank { null }
+            ?: return null
+
+        val poster = fixUrlNull(imageOf(ld?.path("image")) ?: doc.selectFirst("meta[property=og:image]")?.attr("content"))
+        val plot = ld.str("description")
+            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.ifBlank { null }
+        val year = doc.selectFirst("h1")?.text()
+            ?.let { H1_YEAR_RE.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: parseYearFromTable(doc)
+            ?: ld.str("datePublished")?.take(4)?.toIntOrNull()
+        val score = ld?.path("aggregateRating")?.path("ratingValue")?.asDouble(0.0)?.takeIf { it > 0.0 }
+
+        return Meta(
+            title = title,
+            poster = poster,
+            plot = plot,
+            year = year,
+            score = score,
+            tags = readTags(doc, turPath, ld),
+            actors = readActors(ld),
+            trailer = ld?.path("trailer").str("embedUrl"),
+        )
     }
 
     private fun parseYearFromTable(doc: Document): Int? {
@@ -275,15 +310,11 @@ class YabanciDiziNews : MainAPI() {
     }
 
     private fun readActors(node: JsonNode?): List<Actor> {
+        val arr = node?.path("actor") ?: return emptyList()
         val actors = mutableListOf<Actor>()
-        node?.path("actor")?.let { arr ->
-            if (arr.isArray) {
-                arr.forEach { a ->
-                    a.path("name").asText(null)?.ifBlank { null }?.let { actors.add(Actor(it)) }
-                }
-            } else if (arr.isObject) {
-                arr.path("name").asText(null)?.ifBlank { null }?.let { actors.add(Actor(it)) }
-            }
+        when {
+            arr.isArray -> arr.forEach { it.str("name")?.let { name -> actors.add(Actor(name)) } }
+            arr.isObject -> arr.str("name")?.let { actors.add(Actor(it)) }
         }
         return actors
     }
@@ -301,61 +332,50 @@ class YabanciDiziNews : MainAPI() {
         return tags.filter { it.isNotBlank() }.distinct().take(12)
     }
 
-    private suspend fun parseMovie(doc: Document, url: String, ld: JsonNode?): LoadResponse? {
-        val title = ld?.path("name")?.asText(null)?.ifBlank { null }
-            ?: doc.selectFirst("h1")?.text()?.trim()?.replace(Regex("""\s+[İi]zle.*$"""), "")?.ifBlank { null }
-            ?: return null
-
-        val poster = fixUrlNull(jsonImage(ld?.path("image")) ?: doc.selectFirst("meta[property=og:image]")?.attr("content"))
-        val plot = ld?.path("description")?.asText(null)?.ifBlank { null }
-            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.ifBlank { null }
-        val year = parseYearFromTable(doc)
-            ?: ld?.path("datePublished")?.asText(null)?.take(4)?.toIntOrNull()
-        val score = ld?.path("aggregateRating")?.path("ratingValue")?.asDouble(0.0)?.takeIf { it > 0.0 }
-        val duration = parseDurationMinutes(
-            ld?.path("trailer")?.path("timeRequired")?.asText(null)
-                ?: ld?.path("timeRequired")?.asText(null)
-        )
-        val tags = readTags(doc, "/film/tur/", ld)
-        val actors = readActors(ld)
-        val trailer = ld?.path("trailer")?.path("embedUrl")?.asText(null)?.ifBlank { null }
-
-        val recommendations = doc.select("li.mofy-moviesli, div.poster")
+    private fun buildRecommendations(doc: Document, url: String): List<SearchResponse> =
+        doc.select("li.mofy-moviesli, div.poster")
             .mapNotNull { it.toSearchResult()?.takeIf { r -> r.url != url } }
             .distinctBy { it.url }
             .take(20)
 
-        return newMovieLoadResponse(title, url, TvType.Movie, url) {
-            this.posterUrl       = poster
-            this.plot            = plot
-            this.year            = year
-            this.score           = score?.let { Score.from10(it) }
+    private suspend fun parseMovie(doc: Document, url: String, ld: JsonNode?): LoadResponse? {
+        val meta = parseMeta(doc, ld, "/film/tur/", TITLE_IZLE_RE) ?: return null
+        val duration = parseDurationMinutes(
+            ld?.path("trailer").str("timeRequired") ?: ld.str("timeRequired")
+        )
+
+        return newMovieLoadResponse(meta.title, url, TvType.Movie, url) {
+            this.posterUrl       = meta.poster
+            this.plot            = meta.plot
+            this.year            = meta.year
+            this.score           = meta.score?.let { Score.from10(it) }
             this.duration        = duration
-            this.tags            = tags
-            this.recommendations = recommendations
-            addActors(actors)
-            addTrailer(trailer)
+            this.tags            = meta.tags
+            this.recommendations = buildRecommendations(doc, url)
+            addActors(meta.actors)
+            addTrailer(meta.trailer)
         }
     }
 
     private suspend fun parseSeries(doc: Document, url: String, ld: JsonNode?): LoadResponse? {
-        val title = ld?.path("name")?.asText(null)?.ifBlank { null }
-            ?: doc.selectFirst("h1")?.text()?.trim()?.replace(Regex("""\s*\(\d{4}\)\s*$"""), "")?.ifBlank { null }
-            ?: return null
+        val meta = parseMeta(doc, ld, "/dizi/tur/", TITLE_YEAR_RE) ?: return null
+        val episodes = parseEpisodes(doc, ld, meta.poster)
 
-        val poster = fixUrlNull(jsonImage(ld?.path("image")) ?: doc.selectFirst("meta[property=og:image]")?.attr("content"))
-        val plot = ld?.path("description")?.asText(null)?.ifBlank { null }
-            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.ifBlank { null }
-        val year = doc.selectFirst("h1")?.text()
-            ?.let { Regex("""\((\d{4})\)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
-            ?: parseYearFromTable(doc)
-            ?: ld?.path("datePublished")?.asText(null)?.take(4)?.toIntOrNull()
-        val score = ld?.path("aggregateRating")?.path("ratingValue")?.asDouble(0.0)?.takeIf { it > 0.0 }
-        val tags = readTags(doc, "/dizi/tur/", ld)
-        val actors = readActors(ld)
-        val trailer = ld?.path("trailer")?.path("embedUrl")?.asText(null)?.ifBlank { null }
+        return newTvSeriesLoadResponse(meta.title, url, TvType.TvSeries, episodes) {
+            this.posterUrl       = meta.poster
+            this.plot            = meta.plot
+            this.year            = meta.year
+            this.score           = meta.score?.let { Score.from10(it) }
+            this.tags            = meta.tags
+            this.recommendations = buildRecommendations(doc, url)
+            addActors(meta.actors)
+            addTrailer(meta.trailer)
+        }
+    }
 
-        val episodes = LinkedHashMap<String, Episode>()
+    private fun parseEpisodes(doc: Document, ld: JsonNode?, poster: String?): List<Episode> {
+        val episodes = linkedMapOf<String, Episode>()
+
         val seasons = ld?.path("containsSeason")
         if (seasons != null && seasons.isArray) {
             seasons.forEach { season ->
@@ -363,14 +383,11 @@ class YabanciDiziNews : MainAPI() {
                 val eps = season.path("episode")
                 if (eps.isArray) {
                     eps.forEach { ep ->
-                        val epUrl = ep.path("url").asText(null)?.trim()?.ifBlank { null }
-                            ?.let { fixUrlNull(it) } ?: return@forEach
-                        val epNo = ep.path("episodeNumber").asInt(0)
-                        val epName = ep.path("name").asText(null)?.trim()?.ifBlank { null }
+                        val epUrl = ep.str("url")?.let { fixUrlNull(it) } ?: return@forEach
                         episodes[epUrl] = newEpisode(epUrl) {
                             this.season    = seasonNo
-                            this.episode   = epNo
-                            this.name      = epName
+                            this.episode   = ep.path("episodeNumber").asInt(0)
+                            this.name      = ep.str("name")
                             this.posterUrl = poster
                         }
                     }
@@ -379,39 +396,20 @@ class YabanciDiziNews : MainAPI() {
         }
 
         if (episodes.isEmpty()) {
-            val epRegex = Regex("""/sezon-(\d+)/bolum-(\d+)""")
             doc.select("a[href*='/sezon-'][href*='/bolum-']").forEach { a ->
                 val href = fixUrlNull(a.attr("href")) ?: return@forEach
-                val match = epRegex.find(href) ?: return@forEach
-                val seasonNo = match.groupValues[1].toIntOrNull() ?: 1
-                val epNo = match.groupValues[2].toIntOrNull() ?: 0
+                val match = EP_RE.find(href) ?: return@forEach
                 episodes[href] = newEpisode(href) {
-                    this.season    = seasonNo
-                    this.episode   = epNo
+                    this.season    = match.groupValues[1].toIntOrNull() ?: 1
+                    this.episode   = match.groupValues[2].toIntOrNull() ?: 0
                     this.posterUrl = poster
                 }
             }
         }
 
-        val sorted = episodes.values.sortedWith(
+        return episodes.values.sortedWith(
             compareBy({ it.season ?: 0 }, { it.episode ?: 0 })
         )
-
-        val recommendations = doc.select("li.mofy-moviesli, div.poster")
-            .mapNotNull { it.toSearchResult()?.takeIf { r -> r.url != url } }
-            .distinctBy { it.url }
-            .take(20)
-
-        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, sorted) {
-            this.posterUrl       = poster
-            this.plot            = plot
-            this.year            = year
-            this.score           = score?.let { Score.from10(it) }
-            this.tags            = tags
-            this.recommendations = recommendations
-            addActors(actors)
-            addTrailer(trailer)
-        }
     }
 
     override suspend fun loadLinks(
@@ -421,93 +419,16 @@ class YabanciDiziNews : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val pageUrl = fixUrl(data)
-        val initialCookies = mapOf("udys" to newUdys())
 
         return try {
-            val pageResponse = app.get(
-                url = pageUrl,
-                headers = baseHeaders,
-                cookies = initialCookies,
-                referer = "$mainUrl/",
-            )
-            var cookies = pageResponse.cookies + initialCookies
-
-            val doc = pageResponse.document
-            val notLoaded = doc.selectFirst("#not-loaded[data-whatwehave]") ?: run {
-                Log.e(TAG, "not-loaded bulunamadı: $pageUrl")
+            val embedUrl = resolvePlayerUrl(pageUrl) ?: return false
+            val fileUrl = resolveStreamUrl(pageUrl, embedUrl) ?: run {
+                Log.e(TAG, "stream URL bulunamadı: $embedUrl")
                 return false
             }
-            val eid = notLoaded.attr("data-whatwehave").trim()
-            val vLang = notLoaded.attr("data-lang").trim().ifEmpty { "en" }
-            if (eid.isEmpty()) return false
-
-            val postResponse = app.post(
-                url = "$mainUrl/ajax/service",
-                data = mapOf("e_id" to eid, "v_lang" to vLang, "type" to "get_whatwehave"),
-                headers = ajaxHeaders,
-                cookies = cookies,
-                referer = pageUrl,
-            )
-            cookies = cookies + postResponse.cookies
-
-            val json = runCatching { mapper.readTree(postResponse.text) }.getOrNull() ?: run {
-                Log.e(TAG, "ajax/service JSON hatası: ${postResponse.text.take(200)}")
-                return false
-            }
-            val apiIframe = json.path("api_iframe").asText(null)?.trim()?.ifBlank { null } ?: run {
-                Log.e(TAG, "api_iframe yok: ${postResponse.text.take(200)}")
-                return false
-            }
-            val playerUrl = fixUrl(apiIframe)
-
-            var playerResponse = app.get(
-                url = playerUrl,
-                headers = baseHeaders,
-                cookies = cookies,
-                referer = pageUrl,
-            )
-            var playerHtml = playerResponse.text
-            cookies = cookies + playerResponse.cookies
-
-            var attempts = 0
-            while (playerHtml.contains("Lütfen bekleyiniz", ignoreCase = true) && attempts < 3) {
-                val waitToken = Regex("""[?&]t=(\d+)""").find(playerHtml)?.groupValues?.get(1) ?: break
-                val retryUrl = if (playerUrl.contains("?")) "$playerUrl&t=$waitToken" else "$playerUrl?t=$waitToken"
-                playerResponse = app.get(
-                    url = retryUrl,
-                    headers = baseHeaders,
-                    cookies = cookies,
-                    referer = pageUrl,
-                )
-                playerHtml = playerResponse.text
-                cookies = cookies + playerResponse.cookies
-                attempts++
-            }
-            if (playerHtml.contains("Lütfen bekleyiniz", ignoreCase = true)) {
-                Log.e(TAG, "oynatıcı bekleme sayfası geçilemedi")
-                return false
-            }
-
-            val embedUrl = Jsoup.parse(playerHtml).selectFirst("iframe[src]")
-                ?.attr("src")?.trim()?.ifBlank { null }?.let { fixUrl(it) } ?: run {
-                Log.e(TAG, "oynatıcı iframe bulunamadı")
-                return false
-            }
-
-            val embedResponse = app.get(
-                url = embedUrl,
-                headers = externalHeaders,
-                referer = pageUrl,
-            )
-            val embedHtml = embedResponse.text
-            val fileUrl = extractFileUrl(decryptCryptoJs(embedHtml) ?: embedHtml)
-                ?: run {
-                    Log.e(TAG, "stream URL bulunamadı: $embedUrl")
-                    return false
-                }
 
             val referer = runCatching {
-                val uri = java.net.URI(fileUrl)
+                val uri = URI(fileUrl)
                 "${uri.scheme}://${uri.host}/"
             }.getOrDefault("$mainUrl/")
 
@@ -522,20 +443,94 @@ class YabanciDiziNews : MainAPI() {
                     this.quality = getQualityFromName("1080p")
                 }
             )
-            return true
+            true
         } catch (e: Exception) {
             Log.e(TAG, "loadLinks hatası: ${e.message}")
             false
         }
     }
 
+    private suspend fun resolvePlayerUrl(pageUrl: String): String? {
+        val udysCookies = udys()
+        val pageResponse = app.get(
+            url = pageUrl,
+            headers = baseHeaders,
+            cookies = udysCookies,
+            referer = "$mainUrl/",
+        )
+        var cookies = pageResponse.cookies + udysCookies
+
+        val notLoaded = pageResponse.document.selectFirst("#not-loaded[data-whatwehave]") ?: run {
+            Log.e(TAG, "not-loaded bulunamadı: $pageUrl")
+            return null
+        }
+        val eid = notLoaded.attr("data-whatwehave").trim()
+        val vLang = notLoaded.attr("data-lang").trim().ifEmpty { "en" }
+        if (eid.isEmpty()) return null
+
+        val postResponse = app.post(
+            url = "$mainUrl/ajax/service",
+            data = mapOf("e_id" to eid, "v_lang" to vLang, "type" to "get_whatwehave"),
+            headers = ajaxHeaders,
+            cookies = cookies,
+            referer = pageUrl,
+        )
+        cookies = cookies + postResponse.cookies
+
+        val json = runCatching { mapper.readTree(postResponse.text) }.getOrNull() ?: run {
+            Log.e(TAG, "ajax/service JSON hatası: ${postResponse.text.take(200)}")
+            return null
+        }
+        val playerUrl = json.str("api_iframe")?.let { fixUrl(it) } ?: run {
+            Log.e(TAG, "api_iframe yok: ${postResponse.text.take(200)}")
+            return null
+        }
+
+        var playerResponse = app.get(
+            url = playerUrl,
+            headers = baseHeaders,
+            cookies = cookies,
+            referer = pageUrl,
+        )
+        var playerHtml = playerResponse.text
+        cookies = cookies + playerResponse.cookies
+
+        var attempts = 0
+        while (playerHtml.contains(WAIT_TEXT, ignoreCase = true) && attempts < 3) {
+            val waitToken = WAIT_TOKEN_RE.find(playerHtml)?.groupValues?.get(1) ?: break
+            val retryUrl = if (playerUrl.contains("?")) "$playerUrl&t=$waitToken" else "$playerUrl?t=$waitToken"
+            playerResponse = app.get(
+                url = retryUrl,
+                headers = baseHeaders,
+                cookies = cookies,
+                referer = pageUrl,
+            )
+            playerHtml = playerResponse.text
+            cookies = cookies + playerResponse.cookies
+            attempts++
+        }
+        if (playerHtml.contains(WAIT_TEXT, ignoreCase = true)) {
+            Log.e(TAG, "oynatıcı bekleme sayfası geçilemedi")
+            return null
+        }
+
+        return Jsoup.parse(playerHtml).selectFirst("iframe[src]")
+            ?.attr("src")?.trim()?.ifBlank { null }?.let { fixUrl(it) } ?: run {
+            Log.e(TAG, "oynatıcı iframe bulunamadı")
+            null
+        }
+    }
+
+    private suspend fun resolveStreamUrl(pageUrl: String, embedUrl: String): String? {
+        val embedHtml = app.get(url = embedUrl, headers = uaHeaders, referer = pageUrl).text
+        return extractFileUrl(decryptCryptoJs(embedHtml) ?: embedHtml)
+    }
+
     private fun extractFileUrl(html: String): String? =
-        Regex("""file\s*:\s*['"]([^'"]+)['"]""")
-            .find(html)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        FILE_RE.find(html)?.groupValues?.get(1)?.trim()?.ifBlank { null }
 
     private fun decryptCryptoJs(html: String): String? {
-        val match = Regex("""CryptoJS\.AES\.decrypt\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']\s*\)""")
-            .find(html) ?: return null
+        val match = CRYPTO_RE.find(html) ?: return null
         val cipherTextB64 = match.groupValues[1]
         val passphrase = match.groupValues[2]
 
@@ -578,5 +573,14 @@ class YabanciDiziNews : MainAPI() {
 
     companion object {
         private const val TAG = "YDN"
+        private const val WAIT_TEXT = "Lütfen bekleyiniz"
+        private val WAIT_TOKEN_RE = Regex("""[?&]t=(\d+)""")
+        private val EP_RE = Regex("""/sezon-(\d+)/bolum-(\d+)""")
+        private val FILE_RE = Regex("""file\s*:\s*['"]([^'"]+)['"]""")
+        private val CRYPTO_RE = Regex("""CryptoJS\.AES\.decrypt\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']\s*\)""")
+        private val YEAR_RE = Regex("""\b(19|20)\d{2}\b""")
+        private val TITLE_IZLE_RE = Regex("""\s+[İi]zle.*$""")
+        private val TITLE_YEAR_RE = Regex("""\s*\(\d{4}\)\s*$""")
+        private val H1_YEAR_RE = Regex("""\((\d{4})\)""")
     }
 }
