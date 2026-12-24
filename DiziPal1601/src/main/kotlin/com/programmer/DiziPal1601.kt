@@ -16,7 +16,7 @@ import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
 class DiziPal1601 : MainAPI() {
-    override var mainUrl              = "https://dizipal1603.com"
+    override var mainUrl              = "https://dizipal1611.com"
     override var name                 = "DiziPal1601"
     override val hasMainPage          = true
     override var lang                 = "tr"
