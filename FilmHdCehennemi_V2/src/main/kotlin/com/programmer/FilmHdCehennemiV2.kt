@@ -27,7 +27,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
 class FilmHdCehennemiV2 : MainAPI() {
-    override var mainUrl              = "https://www.hdfilmcehennemi.nl"
+    override var mainUrl              = "https://www.hdfilmcehennemi.is"
     override var name                 = "FilmHdCehennemi V2"
     override val hasMainPage          = true
     override var lang                 = "tr"
